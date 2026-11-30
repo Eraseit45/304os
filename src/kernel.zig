@@ -2,13 +2,27 @@
 extern var __bss: u8;
 extern var __bss_end: u8;
 extern var __stack_top: u8;
-
+extern var __kernel_base: u8;
 // 只要两个指针标记的是同一段连续内存的起点和末端
 // 就可以用起点+长度构造切片
 extern var __free_ram: u8;
 extern var __free_ram_end: u8;
 
+const PAGESIZE: usize = 4096;
+
+const PROCS_MAX = 8;
+const PROCS_UNUSED = 0;
+const PROCS_RUNNABLE = 1;
+
+const SATP_SV32: u32 = 1 << 31;
+const PAGE_V = 1 << 0; // valid 位
+const PAGE_R = 1 << 1; // 可读
+const PAGE_W = 1 << 2; // 可写
+const PAGE_X = 1 << 3; // 可执行
+const PAGE_U = 1 << 4; // 用户(用户模式访问)
+
 const std = @import("std");
+const is_aligned = std.mem.isAligned;
 const printf = @import("common.zig").printf;
 
 // 系统panic函数编写
@@ -111,7 +125,7 @@ export fn kernel_main() void {
     proc_b = create_process(@intFromPtr(&procBEntry));
     procAEntry();
 
-    yield();
+    // yield();
 
     // 伪指令
     // 解析成 csrrw x0 cycle, x0, cycle是只读寄存器,会触发非法指令异常
@@ -288,7 +302,6 @@ export fn handle_trap(f: *trap_frame) void {
 // 该内存算法假定内存是被连续分配的
 // 称为线性分配器,一般用于不需要释放内存的场景
 // 接下来要实现的部分是按页分配内存,这里一页给4KB
-const PAGESIZE: usize = 4096;
 fn allocPages(n: u32) u32 {
     const Mem_State = struct {
         // 在函数里塞一个结构体,在编译/调用函数的时候并没有实例化这个结构体
@@ -319,20 +332,17 @@ fn allocPages(n: u32) u32 {
 
 // process management
 
-const PROCS_MAX = 8;
-const PROCS_UNUSED = 0;
-const PROCS_RUNNABLE = 1;
-
-var procs: [PROCS_MAX]process = @splat(.{ .pid = undefined, .state = PROCS_UNUSED, .sp = undefined, .stack = undefined });
+var procs: [PROCS_MAX]process = @splat(.{ .pid = undefined, .state = PROCS_UNUSED, .sp = undefined, .page_table = undefined, .stack = undefined });
 
 const process = struct {
     pid: u32, // 进程id
     state: i32, // 进程状态
-    sp: [*]u32,
     // 栈指针,他指向的是内核栈的栈顶: sp -> stack_top
     // 这里我们向下走13位用来放pc+12个通用寄存器
-    stack: [8192]u8 align(16), // 内核栈
+    sp: [*]u32,
+    page_table: [*]u32, // 页表
     // 保证数组末端栈顶对齐
+    stack: [8192]u8 align(16), // 内核栈
 };
 
 fn create_process(pc: u32) *process {
@@ -359,6 +369,16 @@ fn create_process(pc: u32) *process {
     stack_top[0] = pc;
     // zig 切片右端不包含..
     @memset(stack_top[1..13], 0);
+
+    // 内核页面映射
+    const page_table: [*]u32 = @ptrFromInt(allocPages(1));
+    const page_num = @divFloor(@intFromPtr(&__free_ram_end) - @intFromPtr(&__kernel_base), PAGESIZE);
+    const pages: [*][PAGESIZE]u8 = @ptrCast(&__kernel_base);
+    for (pages[0..page_num]) |*page| {
+        map_page(page_table, @intFromPtr(page), @intFromPtr(page), PAGE_R | PAGE_W | PAGE_X);
+    }
+
+    target_process.page_table = page_table;
     target_process.sp = stack_top;
     return target_process;
 }
@@ -465,12 +485,49 @@ fn yield() void {
     const stack_top = stack_base + next.stack.len;
     asm volatile (
     //  更新下内核栈的状态,设置当前执行进程的初始值
+        \\ sfence.vma
+        // 可以通过在satp中指定一级页表来切换
+        // 内核启动时,默认禁用分页
+        \\ csrw satp, %[satp]
+        \\ sfence.vma
         \\ csrw sscratch, %[sscratch]
         :
-        : [sscratch] "r" (&stack_top),
+        : [satp] "r" (SATP_SV32 | (@intFromPtr(next.page_table) / PAGESIZE)),
+          [sscratch] "r" (stack_top),
           // 因为栈是向上延伸的,所以说把stack的末端作为内核栈的初始值
     );
     const prev: *process = current_proc;
     current_proc = next;
     switch_context(&prev.sp, &next.sp);
+}
+
+// page management
+
+// 完成一级二级页表的映射
+fn map_page(table1: [*]u32, vaddr: usize, paddr: usize, flags: u32) void {
+    if (!is_aligned(vaddr, PAGESIZE)) std.debug.panic("unaligned vaddr {x}", .{vaddr});
+    if (!is_aligned(paddr, PAGESIZE)) std.debug.panic("unaligned paddr {x}", .{paddr});
+
+    const vpn1: u32 = (vaddr >> 22) & 0x3ff;
+    // 如果一级页表项不存在,则创建二级页表
+    if ((table1[vpn1] & PAGE_V) == 0) {
+        const pt_paddr = allocPages(1);
+        table1[vpn1] = ((pt_paddr / PAGESIZE) << 10) | PAGE_V;
+    }
+    // 设置二级页表项以映射物理页面
+    const vpn0: u32 = (vaddr >> 12) & 0x3ff;
+    const table0: [*]u32 = @ptrFromInt((table1[vpn1] >> 10) * PAGESIZE);
+    table0[vpn0] = ((paddr / PAGESIZE) << 10) | flags | PAGE_V;
+}
+
+// 用start来设置用户空间的栈指针并调用应用程序的main函数
+// 不填.bss段是因为内核已经保证了这段内存地址全0
+export fn start() linksection(".text.start") callconv(.naked) void {
+    asm volatile (
+        \\ mv sp, %[stack_top]
+        \\ call main
+        \\ call exit
+        :
+        : [stack_top] "r" (__stack_top),
+    );
 }

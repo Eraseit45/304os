@@ -39,3 +39,10 @@ pub fn printf(comptime format: []const u8, args: anytype) void {
     writer.print(format, args) catch {};
 }
 
+// 用户层内容
+
+fn exit() noreturn {
+    while (true) {}
+}
+
+fn putchar(ch: u8) void {}

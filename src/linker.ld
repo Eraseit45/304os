@@ -5,6 +5,8 @@ SECTIONS
 {
   . = BASE_ADDRESS;
 
+  __kernel_base = .;
+
   .text :{
     KEEP(*(.text.boot));
     *(.text .text.*);
